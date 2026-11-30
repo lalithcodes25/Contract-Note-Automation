@@ -1,27 +1,42 @@
+
 name: Run Contract Note Automation Daily
 
 on:
   schedule:
-    # Runs every day at 03:00 AM UTC -> 8:30 AM IST 
+    # Every day at 03:00 UTC = 08:30 AM IST
     - cron: '0 3 * * *'
-  workflow_dispatch: # Allows manual testing from the Actions tab
+
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   run-script:
     runs-on: ubuntu-latest
 
-    permissions:
-        contents: write
+    env:
+      EMAIL_USER: ${{ secrets.EMAIL_USER }}
+      EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
+      IMAP_SERVER: ${{ secrets.IMAP_SERVER }}
+      DOWNLOAD_DIR: downloads
+      EXCEL_PATH: trade_book.xlsx
+      PDF_PASSWORD: ${{ secrets.PDF_PASSWORD }}
+      DRIVE_FILE_ID: ${{ secrets.DRIVE_FILE_ID }}
+      GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
 
-      - name: Install System Dependencies (Ghostscript for Camelot)
+      - name: Install System Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y ghostscript
@@ -29,61 +44,49 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
 
-      - name: Create .env file and set environment variables securely
-        env:
-          EMAIL_USER: ${{ secrets.EMAIL_USER }}
-          EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
-          IMAP_SERVER: ${{ secrets.IMAP_SERVER }}
-          DOWNLOAD_DIR: downloads
-          EXCEL_PATH: trade_book.xlsx
-          PDF_PASSWORD: ${{ secrets.PDF_PASSWORD }}
-          DRIVE_FILE_ID: ${{ secrets.DRIVE_FILE_ID }}
-          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+      - name: Create .env file
         run: |
-          python -c "
+          python - <<'PY'
           import os
-          
-          # 1. Write clean config values to .env (excluding multiline JSON)
-          env_vars = {
-              'EMAIL_USER': os.environ.get('EMAIL_USER'),
-              'EMAIL_PASS': os.environ.get('EMAIL_PASS'),
-              'IMAP_SERVER': os.environ.get('IMAP_SERVER'),
-              'DOWNLOAD_DIR': os.environ.get('DOWNLOAD_DIR') or 'downloads',
-              'EXCEL_PATH': os.environ.get('EXCEL_PATH') or 'trade_book.xlsx',
-              'PDF_PASSWORD': os.environ.get('PDF_PASSWORD'),
-              'DRIVE_FILE_ID': os.environ.get('DRIVE_FILE_ID')
-          }
-          
-          with open('.env', 'w') as f:
-              for k, v in env_vars.items():
-                  if v:
-                      f.write(f'{k}={v}\n')
-          "
-          
-          # 2. Safely export GDRIVE_SERVICE_ACCOUNT_JSON and other vars to GITHUB_ENV
-          echo "EMAIL_USER=${{ secrets.EMAIL_USER }}" >> $GITHUB_ENV
-          echo "EMAIL_PASS=${{ secrets.EMAIL_PASS }}" >> $GITHUB_ENV
-          echo "IMAP_SERVER=${{ secrets.IMAP_SERVER }}" >> $GITHUB_ENV
-          echo "DOWNLOAD_DIR=downloads" >> $GITHUB_ENV
-          echo "EXCEL_PATH=trade_book.xlsx" >> $GITHUB_ENV
-          echo "PDF_PASSWORD=${{ secrets.PDF_PASSWORD }}" >> $GITHUB_ENV
-          echo "DRIVE_FILE_ID=${{ secrets.DRIVE_FILE_ID }}" >> $GITHUB_ENV
-          
-          # Use GitHub's native multiline delimiter for the JSON key
-          {
-            echo 'GDRIVE_SERVICE_ACCOUNT_JSON<<_EOF_'
-            echo '${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}'
-            echo '_EOF_'
-          } >> $GITHUB_ENV
+          from pathlib import Path
 
-      - name: Run script
-        run: python contract_note_automation.py
+          keys = [
+              "EMAIL_USER",
+              "EMAIL_PASS",
+              "IMAP_SERVER",
+              "DOWNLOAD_DIR",
+              "EXCEL_PATH",
+              "PDF_PASSWORD",
+              "DRIVE_FILE_ID",
+              "GDRIVE_SERVICE_ACCOUNT_JSON",
+          ]
 
-      - name: Commit and push updated run_status.json back to repo
+          with open(".env", "w", encoding="utf-8") as f:
+              for key in keys:
+                  value = os.environ.get(key)
+                  if value is not None:
+                      f.write(f"{key}={value!r}\n")
+
+          PY
+
+      - name: Run contract note automation
         run: |
-          git config --global user.name "GitHub Actions Bot"
-          git config --global user.email "actions@github.com"
-          git add run_status.json
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Update run_status.json [skip ci]" && git push)
+          python -u contract_notes.py
+
+      - name: Commit and push updated status files
+        run: |
+          git config user.name "GitHub Actions Bot"
+          git config user.email "actions@github.com"
+
+          git add -- run_status.json run_status_fno.json
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Update contract note run status [skip ci]"
+            git push origin HEAD:${GITHUB_REF_NAME}
+          else
+            echo "No status changes to commit."
+          fi
