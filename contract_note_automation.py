@@ -1453,6 +1453,13 @@ def download_one_date(target_date):
     """Download one contract note using an independent IMAP connection."""
     mail = None
     try:
+        if not IMAP_SERVER or not IMAP_SERVER.strip():
+            raise ValueError("IMAP_SERVER is missing or empty.")
+
+        IMAP_SERVER = IMAP_SERVER.strip()
+
+        print(f"Connecting to IMAP server: {IMAP_SERVER}")
+
         mail = imaplib.IMAP4_SSL(IMAP_SERVER)
         mail.login(EMAIL_USER, EMAIL_PASS)
         mail.select("inbox")
@@ -2053,6 +2060,13 @@ def main():
   failures = []
   try:
     if not opts["offline"]:
+        if not IMAP_SERVER or not IMAP_SERVER.strip():
+            raise ValueError("IMAP_SERVER is missing or empty.")
+
+        IMAP_SERVER = IMAP_SERVER.strip()
+
+        print(f"Connecting to IMAP server: {IMAP_SERVER}")
+
         mail = imaplib.IMAP4_SSL(IMAP_SERVER)
         mail.login(EMAIL_USER, EMAIL_PASS)
         mail.select("inbox")
