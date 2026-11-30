@@ -11,6 +11,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: contract-note-automation
+  cancel-in-progress: false
+
 jobs:
   run-script:
     runs-on: ubuntu-latest
@@ -47,31 +51,6 @@ jobs:
           if [ -f requirements.txt ]; then
             pip install -r requirements.txt
           fi
-
-      - name: Create .env file
-        run: |
-          python - <<'PY'
-          import os
-          from pathlib import Path
-
-          keys = [
-              "EMAIL_USER",
-              "EMAIL_PASS",
-              "IMAP_SERVER",
-              "DOWNLOAD_DIR",
-              "EXCEL_PATH",
-              "PDF_PASSWORD",
-              "DRIVE_FILE_ID",
-              "GDRIVE_SERVICE_ACCOUNT_JSON",
-          ]
-
-          with open(".env", "w", encoding="utf-8") as f:
-              for key in keys:
-                  value = os.environ.get(key)
-                  if value is not None:
-                      f.write(f"{key}={value!r}\n")
-
-          PY
 
       - name: Run contract note automation
         run: |
