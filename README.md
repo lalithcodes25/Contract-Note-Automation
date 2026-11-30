@@ -209,6 +209,7 @@ pip install -r requirements.txt (if not installed)
 python Tests/validate_pkg.py
 python contract_note_automation.py
 
+# Check why sensex got added and also update charges properly
 
 # important notes while changing .env file and .gitignore
 .env file variable add/change make change in secrets in github repo to work properly
