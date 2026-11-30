@@ -75,7 +75,7 @@ jobs:
 
       - name: Run contract note automation
         run: |
-          python -u contract_notes.py
+          python -u contract_note_automation.py
 
       - name: Commit and push updated status files
         run: |
