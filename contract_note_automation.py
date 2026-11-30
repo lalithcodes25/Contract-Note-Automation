@@ -1388,46 +1388,145 @@ def _fresh_sheet(wb, name):
 
 
 
-def save_book(book, cfg):
-    # Rebuild the managed sheets
-    for segment, settings in SEGMENT_CFG.items():
-        trades_sheet = settings["trades_sheet"]
-        charges_sheet = settings["charges_sheet"]
+def save_book(book, path):
+    """Save the DataFrame-based workbook while preserving unrelated sheets."""
 
-        if trades_sheet in book.sheetnames:
-            del book[trades_sheet]
+    if not path:
+        raise ValueError("Excel output path is missing.")
 
-        if charges_sheet in book.sheetnames:
-            del book[charges_sheet]
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
 
-    if "Total_Charges" in book.sheetnames:
-        del book["Total_Charges"]
+    if os.path.exists(path):
+        wb = openpyxl.load_workbook(path)
+    else:
+        wb = openpyxl.Workbook()
+        wb.active.title = "_temporary"
 
-    # Recreate segment sheets
-    for segment, settings in SEGMENT_CFG.items():
-        trades_ws = book.create_sheet(settings["trades_sheet"])
-        charges_ws = book.create_sheet(settings["charges_sheet"])
+    # ---------------------------------------------------------
+    # Rebuild the four managed sheets
+    # ---------------------------------------------------------
+    for segment in SEGMENTS:
+        settings = SEGMENT_CFG[segment]
 
-        # Add your existing headers/data-writing logic here
-        # Keep the same logic from your original save_book() function.
+        trades_name = settings["trades"]
+        charges_name = settings["charges"]
 
-    # Rebuild Total_Charges
-    total_ws = book.create_sheet("Total_Charges")
+        trades_ws = _fresh_sheet(wb, trades_name)
+        charges_ws = _fresh_sheet(wb, charges_name)
 
-    # Keep your existing Total_Charges formulas and headers here.
+        trades_df = book.get(trades_name, _empty(TRADE_COLS))
+        charges_df = book.get(charges_name, _empty(CHARGE_COLS))
 
-    # Format the Total row only when it exists
-    for ws in book.worksheets:
-        if ws.max_row > 1 and ws.cell(ws.max_row, 1).value == "Total":
+        _write_df(trades_ws, trades_df, TRADE_COLS)
+        _write_df(charges_ws, charges_df, CHARGE_COLS)
+
+        _add_table(
+            trades_ws,
+            settings["trades_table"],
+            "TableStyleMedium2",
+        )
+
+        _add_table(
+            charges_ws,
+            settings["charges_table"],
+            "TableStyleMedium2",
+            totals=True,
+        )
+
+    # Remove the temporary default sheet if this is a new workbook.
+    if "_temporary" in wb.sheetnames:
+        del wb["_temporary"]
+
+    # ---------------------------------------------------------
+    # Rebuild Total_Charges with live SUMIF formulas
+    # ---------------------------------------------------------
+    total_ws = _fresh_sheet(wb, TOTAL_SHEET)
+
+    total_headers = [
+        "date",
+        "Stock Charges",
+        "FNO Charges",
+        "Total Charges",
+    ]
+
+    total_ws.append(total_headers)
+
+    dates = set()
+
+    for sheet_name in (
+        SEGMENT_CFG["stocks"]["charges"],
+        SEGMENT_CFG["fno"]["charges"],
+    ):
+        df = book.get(sheet_name, _empty(CHARGE_COLS))
+
+        if not df.empty:
+            dates.update(
+                str(d).strip()
+                for d in df["date"].dropna()
+            )
+
+    stock_charges_sheet = SEGMENT_CFG["stocks"]["charges"]
+    fno_charges_sheet = SEGMENT_CFG["fno"]["charges"]
+
+    for row_number, trade_date in enumerate(sorted(dates), start=2):
+        total_ws.append([
+            trade_date,
+            (
+                f"=SUMIF('{stock_charges_sheet}'!$A:$A,"
+                f"$A{row_number},"
+                f"'{stock_charges_sheet}'!$E:$E)"
+            ),
+            (
+                f"=SUMIF('{fno_charges_sheet}'!$A:$A,"
+                f"$A{row_number},"
+                f"'{fno_charges_sheet}'!$E:$E)"
+            ),
+            f"=SUM(B{row_number}:C{row_number})",
+        ])
+
+    for column_number, header in enumerate(total_headers, start=1):
+        total_ws.column_dimensions[
+            get_column_letter(column_number)
+        ].width = max(len(header) + 2, 16)
+
+    _add_table(
+        total_ws,
+        TOTAL_TABLE,
+        "TableStyleMedium2",
+        totals=True,
+    )
+
+    # ---------------------------------------------------------
+    # Format Total rows only when they actually exist
+    # ---------------------------------------------------------
+    total_fill = PatternFill(
+        fill_type="solid",
+        fgColor="000000",
+    )
+
+    total_font = Font(
+        color="FFFFFF",
+        bold=True,
+    )
+
+    for ws in wb.worksheets:
+        if (
+            ws.max_row > 1
+            and ws.cell(ws.max_row, 1).value == "Total"
+        ):
             for cell in ws[ws.max_row]:
-                cell.fill = cfg["total_fill"]
-                cell.font = cfg["total_font"]
+                cell.fill = total_fill
+                cell.font = total_font
 
-    book.calculation.fullCalcOnLoad = True
-    book.calculation.forceFullCalc = True
-    book.calculation.calcMode = "auto"
+    # Tell Excel to recalculate formulas when the workbook opens.
+    wb.calculation.fullCalcOnLoad = True
+    wb.calculation.forceFullCalc = True
+    wb.calculation.calcMode = "auto"
 
-    book.save(EXCEL_PATH)
+    wb.save(path)
+
+    print(f"Excel workbook saved: {path}")
+
 
 def download_one_date(target_date):
     """Download one contract note using an independent IMAP connection."""
@@ -1937,140 +2036,293 @@ def _dates_from_local_pdfs():
 
 
 def plan_jobs(opts, explicit_dates, segments, target_end_date):
-    jobs = set()
+    """Create independent date schedules for stocks and F&O."""
 
-    oldest_pdf = oldest_pdf_date()
+    jobs = {}
+
+    local_pdf_dates = _dates_from_local_pdfs()
+    oldest_pdf = local_pdf_dates[0] if local_pdf_dates else None
 
     for segment in segments:
         first_status = get_first_status_date(segment)
-        last_success = get_last_run_date(segment)
+        last_run = get_last_run_date(segment)
         error_dates = get_error_dates(segment)
 
-        # Explicit date selection
+        scheduled_dates = set()
+
+        # -----------------------------------------------------
+        # Explicit dates
+        # -----------------------------------------------------
         if explicit_dates:
-            for d in explicit_dates:
-                if d <= target_end_date:
-                    jobs.add(d)
-            continue
+            scheduled_dates.update(
+                d for d in explicit_dates
+                if d <= target_end_date
+            )
 
-        # --from: process from the specified date
-        if opts.get("from"):
-            start_date = opts["from"]
+        # -----------------------------------------------------
+        # --from YYYYMMDD
+        # -----------------------------------------------------
+        elif opts.get("from_date"):
+            start_date = opts["from_date"]
 
-        # --all: process from the oldest available PDF
-        elif opts.get("all"):
-            start_date = oldest_pdf or first_status
-
-        # --strict: start from the earliest known date
-        elif opts.get("strict"):
-            start_date = first_status or oldest_pdf
-
-        # Normal daily execution
-        else:
-            if last_success:
-                start_date = last_success + timedelta(days=1)
-            else:
-                start_date = first_status or oldest_pdf
-
-        # Add the date range
-        if start_date:
             current_date = start_date
 
             while current_date <= target_end_date:
-                jobs.add(current_date)
+                scheduled_dates.add(current_date)
                 current_date += timedelta(days=1)
 
-        # Retry previous errors
-        for error_date in error_dates:
-            if error_date <= target_end_date:
-                jobs.add(error_date)
+        # -----------------------------------------------------
+        # --all
+        # -----------------------------------------------------
+        elif opts.get("all"):
+            start_date = oldest_pdf or first_status
 
-    return sorted(jobs)
+            if start_date:
+                current_date = start_date
 
-def main():
-    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
-    target_end_date = today - timedelta(days=1)
+                while current_date <= target_end_date:
+                    scheduled_dates.add(current_date)
+                    current_date += timedelta(days=1)
 
-    opts, explicit_dates, segments, strict = parse_args()
+        # -----------------------------------------------------
+        # --strict
+        # -----------------------------------------------------
+        elif opts.get("strict"):
+            start_date = first_status or oldest_pdf
 
-    if not opts["offline"]:
-        download_excel_from_drive()
+            if start_date:
+                current_date = start_date
 
-    cfg = initialize_config()
-    book = load_workbook(EXCEL_PATH)
+                while current_date <= target_end_date:
+                    scheduled_dates.add(current_date)
+                    current_date += timedelta(days=1)
 
-    mail = None
+        # -----------------------------------------------------
+        # Normal daily catch-up
+        # -----------------------------------------------------
+        else:
+            if last_run:
+                start_date = last_run + timedelta(days=1)
+            else:
+                start_date = first_status or oldest_pdf
+
+            if start_date:
+                current_date = start_date
+
+                while current_date <= target_end_date:
+                    scheduled_dates.add(current_date)
+                    current_date += timedelta(days=1)
+
+            # Retry previous Error dates.
+            for error_date in error_dates:
+                if error_date <= target_end_date:
+                    scheduled_dates.add(error_date)
+
+        # -----------------------------------------------------
+        # Add this segment to each scheduled date.
+        # -----------------------------------------------------
+        for d in scheduled_dates:
+            jobs.setdefault(d, []).append(segment)
+
+    return {
+        d: jobs[d]
+        for d in sorted(jobs)
+    }
+
+def connect_to_mail():
+    """Connect and select the Gmail inbox."""
+
+    if not EMAIL_USER:
+        raise ValueError("EMAIL_USER is missing.")
+
+    if not EMAIL_PASS:
+        raise ValueError("EMAIL_PASS is missing.")
+
+    if not IMAP_SERVER:
+        raise ValueError("IMAP_SERVER is missing.")
+
+    mail = imaplib.IMAP4_SSL(IMAP_SERVER.strip())
 
     try:
-        # Connect to Gmail
+        mail.login(EMAIL_USER, EMAIL_PASS)
+
+        status, _ = mail.select("inbox")
+
+        if status != "OK":
+            raise RuntimeError("Unable to select Gmail inbox.")
+
+        print("Successfully connected to Gmail.")
+        return mail
+
+    except Exception:
+        try:
+            mail.logout()
+        except Exception:
+            pass
+        raise
+def main():
+    today = datetime.now(
+        ZoneInfo("Asia/Kolkata")
+    ).date()
+
+    target_end_date = today - timedelta(days=1)
+
+    # parse_args returns exactly TWO values.
+    opts, explicit_dates = parse_args(sys.argv[1:])
+
+    # ---------------------------------------------------------
+    # Determine selected segments.
+    # ---------------------------------------------------------
+    if opts["stocks"] and not opts["fno"]:
+        segments = ["stocks"]
+
+    elif opts["fno"] and not opts["stocks"]:
+        segments = ["fno"]
+
+    else:
+        segments = ["stocks", "fno"]
+
+    strict = opts["strict"]
+
+    print(f"Selected segments: {', '.join(segments)}")
+    print(f"Processing through: {target_end_date}")
+
+    mail = None
+    cfg = None
+    drive_upload = None
+    downloaded_from_drive = False
+
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+
+    try:
+        # -----------------------------------------------------
+        # 1. Google Drive
+        # -----------------------------------------------------
+        if not opts["local"]:
+            drive_upload = handle_google_drive_sync(EXCEL_PATH)
+            downloaded_from_drive = True
+
+        # -----------------------------------------------------
+        # 2. Determine workbook path
+        # -----------------------------------------------------
+        if opts["dry_run"]:
+            base, extension = os.path.splitext(EXCEL_PATH)
+
+            work_path = (
+                f"{base}_dryrun{extension or '.xlsx'}"
+            )
+
+            if os.path.exists(EXCEL_PATH):
+                shutil.copy2(EXCEL_PATH, work_path)
+
+        else:
+            work_path = EXCEL_PATH
+
+        # -----------------------------------------------------
+        # 3. Initialize Config and load DataFrame workbook
+        # -----------------------------------------------------
+        cfg = Config(
+            dry_run=opts["dry_run"],
+            offline=opts["offline"],
+            local=opts["local"],
+            debug_tables=opts["debug_tables"],
+            work_path=work_path,
+        )
+
+        cfg.book = load_book(work_path)
+
+        # -----------------------------------------------------
+        # 4. Connect to Gmail
+        # -----------------------------------------------------
         if not opts["offline"]:
             mail = connect_to_mail()
 
-        # Download historical PDFs for --all or first-time execution
+        # -----------------------------------------------------
+        # 5. Download historical PDFs on --all or first run
+        # -----------------------------------------------------
         first_run = any(
             get_first_status_date(segment) is None
             for segment in segments
         )
 
-        if (
-            not opts["offline"]
-            and (
-                opts.get("all")
-                or (
-                    first_run
-                    and not opts.get("from")
-                    and not explicit_dates
-                )
+        should_download_history = (
+            opts["all"]
+            or (
+                first_run
+                and not opts["from_date"]
+                and not explicit_dates
             )
-        ):
+        )
+
+        if not opts["offline"] and should_download_history:
+            print("Downloading historical contract notes...")
+
             download_all_contract_notes(
                 mail,
-                end_date=target_end_date
+                end_date=target_end_date,
             )
 
-        # Plan dates using segment-specific status
+        # -----------------------------------------------------
+        # 6. Plan dates independently for each segment
+        # -----------------------------------------------------
         jobs = plan_jobs(
             opts,
             explicit_dates,
             segments,
-            target_end_date
+            target_end_date,
         )
 
-        print(f"Dates scheduled for processing: {len(jobs)}")
+        print(f"Dates scheduled: {len(jobs)}")
+
+        for d, date_segments in jobs.items():
+            print(
+                f"    {d}: {', '.join(date_segments)}"
+            )
 
         if not jobs:
             print("No dates to process.")
             return
 
-        # Download missing PDFs concurrently
+        # -----------------------------------------------------
+        # 7. Download PDFs concurrently
+        # -----------------------------------------------------
+        download_errors = set()
+
         if not opts["offline"]:
+            job_dates = list(jobs.keys())
+
             with ThreadPoolExecutor(max_workers=5) as executor:
                 download_results = list(
-                    executor.map(download_one_date, jobs)
+                    executor.map(
+                        download_one_date,
+                        job_dates,
+                    )
                 )
 
-            download_errors = set()
-
             for d, result in download_results:
+
                 if isinstance(result, Exception):
-                    print(f"!! Download failed for {d}: {result}")
+                    print(
+                        f"!! Download failed for {d}: {result}"
+                    )
+
                     download_errors.add(d)
 
-                    for segment in segments:
+                    for segment in jobs[d]:
                         update_status(
                             segment,
                             d,
                             "Error",
-                            str(result)
+                            cfg,
                         )
 
-        else:
-            download_errors = set()
-
-        # Process downloaded PDFs
+        # -----------------------------------------------------
+        # 8. Process dates and only their required segments
+        # -----------------------------------------------------
         failures = []
 
-        for d in jobs:
+        for d, date_segments in jobs.items():
+
             if d in download_errors:
                 failures.append(d)
                 continue
@@ -2080,35 +2332,71 @@ def main():
                     d,
                     None,
                     cfg,
-                    segments,
-                    strict=strict
+                    date_segments,
+                    strict=strict,
                 )
+
             except Exception as exc:
-                print(f"!! Processing failed for {d}: {exc}")
+                print(
+                    f"!! Processing failed for {d}: {exc}"
+                )
+
                 failures.append(d)
 
-        # Save final workbook
-        if not opts.get("dry_run") and not opts["offline"]:
-            save_book(book, cfg)
-            upload_excel_to_drive()
+        # -----------------------------------------------------
+        # 9. Upload workbook if something was saved
+        # -----------------------------------------------------
+        if (
+            cfg.saved_any
+            and not opts["dry_run"]
+            and drive_upload is not None
+        ):
+            drive_upload()
 
+        # -----------------------------------------------------
+        # 10. Final report
+        # -----------------------------------------------------
         if failures:
-            print(f"Completed with {len(failures)} failed dates.")
+            print(
+                f"Completed with {len(failures)} failed date(s): "
+                f"{failures}"
+            )
         else:
             print("Processing completed successfully.")
 
+        if opts["dry_run"]:
+            print(f"Dry-run workbook: {work_path}")
+
     finally:
-        if mail:
+        # -----------------------------------------------------
+        # Close Gmail
+        # -----------------------------------------------------
+        if mail is not None:
             try:
                 mail.logout()
             except Exception:
                 pass
 
-        if not opts.get("dry_run") and not opts["offline"]:
+        # -----------------------------------------------------
+        # Clean up PDFs only in normal online execution
+        # -----------------------------------------------------
+        if not opts["dry_run"] and not opts["offline"]:
             cleanup_downloads()
 
-            if os.path.exists(EXCEL_PATH):
+        # -----------------------------------------------------
+        # Remove the temporary Drive-downloaded Excel file.
+        # Keep local files and dry-run output.
+        # -----------------------------------------------------
+        if (
+            downloaded_from_drive
+            and os.path.exists(EXCEL_PATH)
+        ):
+            try:
                 os.remove(EXCEL_PATH)
+                print("Removed temporary local Excel copy.")
+            except Exception as exc:
+                print(f"Could not remove temporary Excel file: {exc}")
 
+                
 if __name__ == "__main__":
   main()
